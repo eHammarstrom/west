@@ -612,6 +612,10 @@ def validate(data: Any) -> dict[str, Any]:
 # as it is parsed from YAML, before conversion to string.
 RawGroupType = str | int | float
 
+# A 'raw' element in a manifest 'project-filter:' list,
+# as it is parsed from YAML, before conversion to string.
+RawProjectFilterType = str | int | float
+
 def is_group(raw_group: RawGroupType) -> bool:
     '''Is a 'raw' project group value 'raw_group' valid?
 
@@ -1480,6 +1484,10 @@ class Manifest:
         # applied so that e.g. ['-foo', '+foo', '-bar'] becomes
         # ['-bar'], with filters imported from other manifests applied.
         self.group_filter: GroupFilterType = []
+        # The final, effective project filter from manifest sources only
+        # This is separate from the configuration-based project filters
+        # in self._ctx.project_filter
+        self.project_filter: list[str] = []
 
         # Initialize private state, some of which is also overwritten
         # later as needed.
@@ -1629,6 +1637,8 @@ class Manifest:
         r['manifest'] = {}
         if self.group_filter:
             r['manifest']['group-filter'] = self.group_filter
+        if self.project_filter:
+            r['manifest']['project-filter'] = self.project_filter
         r['manifest']['projects'] = project_dicts
         r['manifest']['self'] = self.projects[MANIFEST_PROJECT_INDEX].as_dict()
 
@@ -2012,6 +2022,9 @@ class Manifest:
         # Load data from "group-filter:".
         self._load_group_filter(manifest_data)
 
+        # Load data from "project-filter:".
+        self._load_project_filter(manifest_data)
+
         # Add this manifest's projects to the map, and handle imported
         # projects and group-filter values.
         url_bases = {r['name']: r['url-base'] for r in
@@ -2106,6 +2119,70 @@ class Manifest:
                 self._malformed(
                     f'{source}group filter contains invalid item "{item}"; '
                     f'"{group}" is an invalid group name')
+
+            ret.append(item)
+
+        return ret
+
+    def _load_project_filter(self, manifest_data: dict[str, Any]) -> None:
+        # Update self.project_filter from manifest_data.
+
+        if 'project-filter' not in manifest_data:
+            _logger.debug('project-filter: unset')
+            return
+
+        raw_filter: list[RawProjectFilterType] = manifest_data['project-filter']
+        if not raw_filter:
+            self._malformed('"manifest: project-filter:" may not be empty')
+
+        project_filter_strings = self._validated_project_filter('manifest', raw_filter)
+        _logger.debug('project-filter: %s', project_filter_strings)
+
+        # Store the manifest project filter strings for serialization
+        # and convert to ProjectFilterElt for runtime use
+        self.project_filter.extend(project_filter_strings)
+
+        # Also add to the context's project filter for runtime filtering
+        for item in project_filter_strings:
+            make_active = item.startswith('+')
+            regexp = item[1:]
+            pattern = re.compile(regexp)  # We already validated this
+            self._ctx.project_filter.append(ProjectFilterElt(pattern=pattern, make_active=make_active))
+
+    def _validated_project_filter(
+            self, source: str | None, raw_filter: list[RawProjectFilterType]
+    ) -> list[str]:
+        # Helper function for cleaning up nonempty manifest:
+        # project-filter: values.
+
+        if source is not None:
+            source += ' '
+        else:
+            source = ''
+
+        ret: list[str] = []
+        for item in raw_filter:
+            if not isinstance(item, str):
+                item = str(item)
+
+            if (not item) or (item[0] not in ('+', '-')):
+                self._malformed(
+                    f'{source}project filter contains invalid item "{item}"; '
+                    'this must begin with "+" or "-"')
+
+            if len(item) == 1:
+                self._malformed(
+                    f'{source}project filter contains invalid item "{item}"; '
+                    'a bare "+" or "-" contains no regular expression')
+
+            regexp = item[1:]
+
+            try:
+                re.compile(regexp)  # Validate the regular expression
+            except re.error as e:
+                self._malformed(
+                    f'{source}project filter contains invalid item "{item}"; '
+                    f'invalid regular expression "{regexp}": {str(e)}')
 
             ret.append(item)
 

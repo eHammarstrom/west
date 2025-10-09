@@ -13,13 +13,21 @@
 #
 #  DO NOT CHANGE THIS FILE WITHOUT:
 #
-#  - updating west.manifest.SCHEMA_VERSION and 
+#  - updating west.manifest.SCHEMA_VERSION and
 #    west.manifest._VALID_SCHEMA_VERS
 #  - reviewing and updating sphinx documentation
 #
 # --------------------------------------------------------------
 
 schema;groups-schema:
+  type: seq
+  sequence:
+    - type: str
+    - type: int
+    - type: float
+  matching: any
+
+schema;projects-schema:
   type: seq
   sequence:
     - type: str
@@ -141,6 +149,13 @@ mapping:
   group-filter:
     required: false
     include: groups-schema
+
+  # If present, a list of project filter patterns to enable and disable projects.
+  # Prefix a regular expression pattern with "-" to disable matching projects;
+  # prefix with "+" to enable matching projects.
+  project-filter:
+    required: false
+    include: projects-schema
 
   # The "self" key specifies values for the project containing the manifest
   # file (the "manifest repository").
