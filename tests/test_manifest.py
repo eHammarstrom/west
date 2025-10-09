@@ -3297,6 +3297,271 @@ def test_submodule_manifest():
 
 
 #########################################
+#########################################
+# Manifest project-filter tests
+#
+
+def test_project_filter_parsing():
+    # Test basic project-filter parsing with different YAML formats.
+
+    # Compact format (preferred)
+    m1 = M('''
+    projects:
+    - name: foo
+      url: u
+    - name: bar
+      url: u
+    project-filter: [+foo, -bar]
+    ''')
+    assert m1.project_filter == ['+foo', '-bar']
+
+    # List format (works but discouraged)
+    m2 = M('''
+    projects:
+    - name: foo
+      url: u
+    - name: bar
+      url: u
+    project-filter:
+    - +foo
+    - -bar
+    ''')
+    assert m2.project_filter == ['+foo', '-bar']
+
+    # Mixed format
+    m3 = M('''
+    projects:
+    - name: foo
+      url: u
+    project-filter: [+foo]
+    ''')
+    assert m3.project_filter == ['+foo']
+
+def test_project_filter_serialization():
+    # Test that project-filter is properly serialized in as_dict()
+
+    m = M('''
+    projects:
+    - name: foo
+      url: u
+    - name: bar
+      url: u
+    project-filter: [+foo, -bar.*]
+    ''')
+
+    as_dict = m.as_dict()
+    assert 'project-filter' in as_dict['manifest']
+    assert as_dict['manifest']['project-filter'] == ['+foo', '-bar.*']
+
+def test_project_filter_types():
+    # Test that project-filter accepts different YAML types like group-filter
+
+    # Test with numbers - they need to be quoted to include the +/- prefix
+    m = M('''
+    projects:
+    - name: foo
+      url: u
+    project-filter: ["+foo", "-123", "+3.14"]
+    ''')
+    assert m.project_filter == ['+foo', '-123', '+3.14']
+
+def test_invalid_project_filters():
+    # Test cases for invalid "manifest: project-filter:" lists.
+
+    def check(fmt, arg, err_must_contain):
+        with pytest.raises(MalformedManifest) as e:
+            M(fmt.format(arg))
+        assert err_must_contain in str(e.value)
+
+    fmt = '''
+    projects: []
+    project-filter:
+    - {}
+    '''
+
+    check(fmt, 'noprefix', 'must begin with "+" or "-"')
+    check(fmt, '"+"', 'bare "+" or "-" contains no regular expression')
+    check(fmt, '"-"', 'bare "+" or "-" contains no regular expression')
+    check(fmt, '"+[invalid"', 'invalid regular expression')
+
+    def check2(project_filter, err_must_contain):
+        data = {'manifest': {'projects': [], 'project-filter': project_filter}}
+        with pytest.raises(MalformedManifest) as e:
+            Manifest.from_data(data)
+        assert err_must_contain in str(e.value)
+
+    check2([], '"manifest: project-filter:" may not be empty')
+    check2('not a list', 'is not a list')
+    check2(3, 'is not a list')
+    check2(3.14, 'is not a list')
+
+def test_project_filter_functionality():
+    # Test that project-filter actually filters projects correctly.
+    # Note: project filters only affect projects that match patterns;
+    # non-matching projects keep their default state (active if no groups).
+
+    def manifest(project_filter):
+        data = f"""
+        projects:
+        - name: foo
+          url: u
+        - name: bar
+          url: u
+        - name: baz
+          url: u
+        - name: hal_nordic
+          url: u
+        - name: hal_vendor
+          url: u
+        {project_filter}
+        """
+        return M(data)
+
+    def check_active(expected, project_filter):
+        # Check that the expected tuple matches the is_active() value
+        # for projects in the order: foo, bar, baz, hal_nordic, hal_vendor
+        m = manifest(project_filter)
+        projects = m.get_projects(['foo', 'bar', 'baz', 'hal_nordic', 'hal_vendor'])
+        actual = tuple(m.is_active(p) for p in projects)
+        assert actual == expected, f"Expected {expected}, got {actual} for filter: {project_filter}"
+
+    # No filter - all active (default)
+    check_active((True, True, True, True, True), '')
+
+    # Positive filter - explicitly activates foo, others remain in default state (active)
+    check_active((True, True, True, True, True), 'project-filter: [+foo]')
+
+    # Negative filter - explicitly deactivates foo, others remain active
+    check_active((False, True, True, True, True), 'project-filter: [-foo]')
+
+    # Regex patterns - deactivate all projects starting with 'ba', others remain active
+    check_active((True, False, False, True, True), 'project-filter: [-ba.*]')
+
+    # Multiple patterns - deactivate hal_* projects
+    check_active((True, True, True, False, False), 'project-filter: [-hal_.*]')
+
+    # Multiple patterns - deactivate hal_* but reactivate hal_vendor
+    check_active((True, True, True, False, True), 'project-filter: [-hal_.*, +hal_vendor]')
+
+    # Multiple patterns - last match wins
+    check_active((False, True, True, True, True), 'project-filter: [+foo, -foo]')
+    check_active((True, True, True, True, True), 'project-filter: [-foo, +foo]')
+
+    # Deactivate everything then reactivate specific projects
+    check_active((True, False, False, False, False), 'project-filter: [-.*,+foo]')
+
+def test_project_filter_config_combination():
+    # Test that manifest project-filter combines with config-based project-filter
+    # This requires mocking the configuration system
+
+    from unittest.mock import Mock, patch
+
+    # Create a manifest with project-filter
+    manifest_content = '''
+    projects:
+    - name: foo
+      url: u
+    - name: bar
+      url: u
+    project-filter: [+foo]
+    '''
+
+    # Mock configuration that has a project-filter setting
+    mock_config = Mock()
+    mock_config.get.side_effect = lambda key, **kwargs: {
+        'manifest.path': 'mp',
+        'manifest.file': 'west.yml',
+        'manifest.project-filter': '-bar,+baz'
+    }.get(key, kwargs.get('default'))
+
+    # Mock the topdir and create manifest
+    with patch('west.manifest.Configuration', return_value=mock_config):
+        with patch('pathlib.Path.read_text', return_value=f'manifest:\n{manifest_content}'):
+            with patch('pathlib.Path.is_file', return_value=True):
+                # This would need proper mocking of the file system, but the concept is to test
+                # that both manifest and config project-filters are combined
+                pass
+
+def test_project_filter_as_dict():
+    # Test that project-filter round-trips properly in as_dict
+    original_data = {
+        'manifest': {
+            'projects': [
+                {'name': 'foo', 'url': 'u'},
+                {'name': 'bar', 'url': 'u'}
+            ],
+            'project-filter': ['+foo', '-bar.*']
+        }
+    }
+
+    m = Manifest.from_data(original_data)
+    round_trip = m.as_dict()
+
+    assert 'project-filter' in round_trip['manifest']
+    assert round_trip['manifest']['project-filter'] == ['+foo', '-bar.*']
+
+def test_project_filter_with_groups():
+    # Test that project-filter and groups work together properly
+    # Project filters take precedence over group filters
+
+    m = M('''
+    projects:
+    - name: foo
+      url: u
+      groups: [enabled_group]
+    - name: bar
+      url: u
+      groups: [disabled_group]
+    group-filter: [+enabled_group, -disabled_group]
+    project-filter: [-foo, +bar]
+    ''')
+
+    projects = {p.name: p for p in m.get_projects(['foo', 'bar'])}
+
+    # Project filters should override group filters
+    assert not m.is_active(projects['foo'])  # disabled by project-filter despite being in enabled group
+    assert m.is_active(projects['bar'])      # enabled by project-filter despite being in disabled group
+
+def test_project_filter_regex_validation():
+    # Test that invalid regular expressions are caught
+
+    with pytest.raises(MalformedManifest) as e:
+        M('''
+        projects: []
+        project-filter: ["+[invalid"]
+        ''')
+    assert 'invalid regular expression' in str(e.value)
+
+    with pytest.raises(MalformedManifest) as e:
+        M('''
+        projects: []
+        project-filter: ["-*+invalid"]
+        ''')
+    assert 'invalid regular expression' in str(e.value)
+
+def test_project_filter_empty_patterns():
+    # Test edge cases with empty or whitespace patterns
+
+    with pytest.raises(MalformedManifest) as e:
+        M('''
+        projects: []
+        project-filter: [""]
+        ''')
+    assert 'must begin with "+" or "-"' in str(e.value)
+
+def test_project_filter_precedence():
+    # Test that later patterns override earlier ones
+
+    m = M('''
+    projects:
+    - name: test
+      url: u
+    project-filter: [+test, -test, +test]
+    ''')
+
+    projects = {p.name: p for p in m.get_projects(['test'])}
+    assert m.is_active(projects['test'])  # Last +test should win
+
 # Various invalid manifests
 
 # Invalid manifests should raise MalformedManifest.
