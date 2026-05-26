@@ -1243,6 +1243,11 @@ class Update(_ProjectCommand):
                     usage and synced on subsequent fetches (if necessary).
                     This cache has the lowest priority (Prio 2).''',
         )
+        group.add_argument(
+            '--auto-cache-lock',
+            action='store_true',
+            help='''lock file to use for synchronizing access to the auto-cache
+                    across multiple west processes; depends on --auto-cache being enabled.''',
 
         parser.epilog = textwrap.dedent('''\
         CACHING
@@ -1423,6 +1428,7 @@ class Update(_ProjectCommand):
         self.path_cache = args.path_cache or config.get('update.path-cache')
         self.name_cache = args.name_cache or config.get('update.name-cache')
         self.auto_cache = args.auto_cache or config.get('update.auto-cache')
+        self.auto_cache_lock = args.auto_cache_lock or config.get('update.auto-cache-lock')
         self.sync_submodules = config.getboolean('update.sync-submodules', default=True)
 
         self.group_filter: List[str] = []
@@ -1842,7 +1848,35 @@ class Update(_ProjectCommand):
 
             # The auto-cache needs to be updated. Sync with remote.
             self.dbg(f'{project.name}: update auto-cache ({cache_dir}) with remote')
+
+            if self.auto_cache_lock:
+                # Check if a lock file already exists for this cache_dir, if not create one so that
+                # someone else don't update the cache at the same time.
+                # We will remove the lock file once this call is done.
+                lock_file = cache_dir + '.lock'
+                try:
+                    with open(lock_file, 'x'):
+                        pass
+                except FileExistsError:
+                    self.dbg(
+                        f'{project.name}: auto-cache is currently locked by another process, '
+                        f'skipping update for {cache_dir}'
+                    )
+                    # Wait until update is done, but timeout with failure if it is not done within
+                    # a reasonable time (e.g. 5 minutes) to avoid waiting indefinitely.
+                    for _ in range(300):
+                        if not Path(lock_file).exists():
+                            break
+                        time.sleep(1)
+                    else:
+                        self.die(
+                            f'{project.name}: auto-cache is still locked after waiting for 10 minutes, '
+                            f'please check if another process is hogging: {lock_file}'
+                        )
+                    return
             project.git(['remote', 'update', '--prune'], cwd=cache_dir, check=False)
+            if self.auto_cache_lock:
+                os.remove(lock_file)
 
     def init_project(self, project):
         # update() helper. Initialize an uncloned project repository.
